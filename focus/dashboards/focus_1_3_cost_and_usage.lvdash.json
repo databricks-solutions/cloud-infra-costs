@@ -1,0 +1,2462 @@
+{
+  "datasets": [
+    {
+      "name": "ds_cost",
+      "displayName": "Cost and usage (daily)",
+      "queryLines": [
+        "SELECT CAST(ChargePeriodStart AS DATE) AS charge_date,\n",
+        "ServiceProviderName, HostProviderName, InvoiceIssuerName,\n",
+        "SubAccountId, SubAccountLabel AS SubAccountName,\n",
+        "ServiceCategory, ServiceSubcategory, ServiceName, ResourceType,\n",
+        "ChargeCategory, PricingCategory,\n",
+        "SUM(EffectiveCost) AS effective_cost,\n",
+        "SUM(BilledCost) AS billed_cost,\n",
+        "SUM(ListCost) AS list_cost,\n",
+        "SUM(CASE WHEN ChargeCategory = 'Usage' AND ListUnitPrice IS NOT NULL AND ContractedUnitPrice IS NOT NULL THEN ListCost - EffectiveCost ELSE 0 END) AS savings\n",
+        "FROM (\n",
+        "SELECT *, CASE WHEN min(SubAccountId) OVER (PARTITION BY coalesce(SubAccountName, SubAccountId)) <> max(SubAccountId) OVER (PARTITION BY coalesce(SubAccountName, SubAccountId)) THEN concat(coalesce(SubAccountName, SubAccountId), ' (', SubAccountId, ')') ELSE coalesce(SubAccountName, SubAccountId) END AS SubAccountLabel\n",
+        "FROM (\n",
+        "-- Databricks System Tables to FOCUS 1.3 Mapping Query\n",
+        "-- Compatible with Databricks SQL and Unity Catalog\n",
+        "-- Specification: https://focus.finops.org/focus-specification/v1-3/\n",
+        "\n",
+        "-- Usage: Replace :account_prices with your account-level prices table path.\n",
+        "--        If you are not in the Account Prices Preview, use system.billing.list_prices.\n",
+        "--        If you are in the Account Prices Preview (AWS/GCP only), use system.billing.account_prices.\n",
+        "WITH pipeline_names AS (\n",
+        "  -- Latest known name per pipeline (system.lakeflow.pipelines is an SCD table)\n",
+        "  SELECT account_id, workspace_id, pipeline_id, name AS pipeline_name\n",
+        "  FROM system.lakeflow.pipelines\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, pipeline_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "cluster_names AS (\n",
+        "  -- Latest known name per cluster\n",
+        "  SELECT account_id, workspace_id, cluster_id, cluster_name\n",
+        "  FROM system.compute.clusters\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, cluster_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "warehouse_names AS (\n",
+        "  -- Latest known name per SQL warehouse\n",
+        "  SELECT account_id, workspace_id, warehouse_id, warehouse_name\n",
+        "  FROM system.compute.warehouses\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, warehouse_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "list_prices as (\n",
+        "  select *\n",
+        "  from system.billing.list_prices\n",
+        "  where currency_code = 'USD'\n",
+        "),\n",
+        "account_prices as (\n",
+        "  select *\n",
+        "  from IDENTIFIER(:account_prices)\n",
+        "  where currency_code = 'USD'\n",
+        "),\n",
+        "usage_with_pricing AS (\n",
+        "  SELECT\n",
+        "    u.record_id,\n",
+        "    u.account_id,\n",
+        "    u.workspace_id,\n",
+        "    w.workspace_name,\n",
+        "    u.sku_name,\n",
+        "    u.cloud,\n",
+        "    u.usage_start_time,\n",
+        "    u.usage_end_time,\n",
+        "    u.usage_date,\n",
+        "    u.usage_quantity,\n",
+        "    u.usage_unit,\n",
+        "    u.usage_type,\n",
+        "    u.custom_tags,\n",
+        "    u.usage_metadata,\n",
+        "    u.product_features,\n",
+        "    u.billing_origin_product,\n",
+        "    -- Resource names from system tables\n",
+        "    pip.pipeline_name,\n",
+        "    cl.cluster_name,\n",
+        "    wh.warehouse_name,\n",
+        "    -- Join pricing to get list rates\n",
+        "    lp.currency_code,\n",
+        "    lp.price_start_time,\n",
+        "    CAST(lp.pricing.default AS DECIMAL(30, 15)) AS list_unit_price,\n",
+        "    CAST(ap.pricing.default AS DECIMAL(30, 15)) AS account_unit_price\n",
+        "  FROM\n",
+        "    system.billing.usage u\n",
+        "      LEFT JOIN list_prices lp\n",
+        "        ON u.sku_name = lp.sku_name\n",
+        "        AND u.usage_unit = lp.usage_unit\n",
+        "        AND u.account_id = lp.account_id\n",
+        "        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)\n",
+        "        AND u.cloud = lp.cloud\n",
+        "        AND u.usage_end_time >= lp.price_start_time\n",
+        "        AND (lp.price_end_time IS NULL OR u.usage_end_time < lp.price_end_time)\n",
+        "      LEFT JOIN account_prices ap\n",
+        "        ON u.sku_name = ap.sku_name\n",
+        "        AND u.usage_unit = ap.usage_unit\n",
+        "        AND u.account_id = ap.account_id\n",
+        "        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)\n",
+        "        AND u.cloud = ap.cloud\n",
+        "        AND u.usage_end_time >= ap.price_start_time\n",
+        "        AND (ap.price_end_time IS NULL OR u.usage_end_time < ap.price_end_time)\n",
+        "      LEFT JOIN system.access.workspaces_latest w\n",
+        "        ON u.account_id = w.account_id\n",
+        "        AND u.workspace_id = w.workspace_id\n",
+        "      LEFT JOIN pipeline_names pip\n",
+        "        ON u.account_id = pip.account_id\n",
+        "        AND u.workspace_id = pip.workspace_id\n",
+        "        AND u.usage_metadata.dlt_pipeline_id = pip.pipeline_id\n",
+        "      LEFT JOIN cluster_names cl\n",
+        "        ON u.account_id = cl.account_id\n",
+        "        AND u.workspace_id = cl.workspace_id\n",
+        "        AND u.usage_metadata.cluster_id = cl.cluster_id\n",
+        "      LEFT JOIN warehouse_names wh\n",
+        "        ON u.account_id = wh.account_id\n",
+        "        AND u.workspace_id = wh.workspace_id\n",
+        "        AND u.usage_metadata.warehouse_id = wh.warehouse_id\n",
+        ")\n",
+        "SELECT\n",
+        "  -- 3.1.1 Allocated Method ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedMethodId,\n",
+        "  -- 3.1.2 Allocated Method Details (Recommended)\n",
+        "  CAST(NULL AS STRING) AS AllocatedMethodDetails,\n",
+        "  -- 3.1.3 Allocated Resource ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedResourceId,\n",
+        "  -- 3.1.4 Allocated Resource Name (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedResourceName,\n",
+        "  -- 3.1.5 Allocated Tags (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedTags,\n",
+        "  -- 3.1.6 Availability Zone (Recommended)\n",
+        "  CAST(NULL AS STRING) AS AvailabilityZone,\n",
+        "  -- 3.1.7 Billed Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS BilledCost,\n",
+        "  -- 3.1.8 Billing Account ID (Mandatory)\n",
+        "  u.account_id AS BillingAccountId,\n",
+        "  -- 3.1.9 Billing Account Name (Mandatory)\n",
+        "  u.account_id AS BillingAccountName,\n",
+        "  -- 3.1.10 Billing Account Type (Conditional)\n",
+        "  CAST(NULL AS STRING) AS BillingAccountType,\n",
+        "  -- 3.1.11 Billing Currency (Mandatory)\n",
+        "  COALESCE(u.currency_code, 'USD') AS BillingCurrency,\n",
+        "  -- 3.1.12 Billing Period End (Mandatory) \u2014 exclusive end of the calendar month\n",
+        "  DATE_TRUNC('MONTH', u.usage_date)\n",
+        "  + INTERVAL 1 MONTH AS BillingPeriodEnd,\n",
+        "  -- 3.1.13 Billing Period Start (Mandatory)\n",
+        "  DATE_TRUNC('MONTH', u.usage_date) AS BillingPeriodStart,\n",
+        "  -- 3.1.14 Capacity Reservation ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CapacityReservationId,\n",
+        "  -- 3.1.15 Capacity Reservation Status (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CapacityReservationStatus,\n",
+        "  -- 3.1.16 Charge Category (Mandatory)\n",
+        "  'Usage' AS ChargeCategory,\n",
+        "  -- 3.1.17 Charge Class (Mandatory)\n",
+        "  CAST(NULL AS STRING) AS ChargeClass,\n",
+        "  -- 3.1.18 Charge Description (Mandatory)\n",
+        "  u.sku_name AS ChargeDescription,\n",
+        "  -- 3.1.19 Charge Frequency (Recommended)\n",
+        "  'Usage-Based' AS ChargeFrequency,\n",
+        "  -- 3.1.20 Charge Period End (Mandatory)\n",
+        "  u.usage_end_time AS ChargePeriodEnd,\n",
+        "  -- 3.1.21 Charge Period Start (Mandatory)\n",
+        "  u.usage_start_time AS ChargePeriodStart,\n",
+        "  -- 3.1.22 Commitment Discount Category (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountCategory,\n",
+        "  -- 3.1.23 Commitment Discount ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountId,\n",
+        "  -- 3.1.24 Commitment Discount Name (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountName,\n",
+        "  -- 3.1.25 Commitment Discount Quantity (Conditional)\n",
+        "  CAST(NULL AS DECIMAL(30, 15)) AS CommitmentDiscountQuantity,\n",
+        "  -- 3.1.26 Commitment Discount Status (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountStatus,\n",
+        "  -- 3.1.27 Commitment Discount Type (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountType,\n",
+        "  -- 3.1.28 Commitment Discount Unit (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountUnit,\n",
+        "  -- 3.1.29 Consumed Quantity (Conditional)\n",
+        "  CAST(u.usage_quantity AS DECIMAL(30, 15)) AS ConsumedQuantity,\n",
+        "  -- 3.1.30 Consumed Unit (Conditional)\n",
+        "  u.usage_unit AS ConsumedUnit,\n",
+        "  -- 3.1.31 Contract Applied (Conditional)\n",
+        "  CAST(NULL AS STRING) AS ContractApplied,\n",
+        "  -- 3.1.32 Contracted Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS ContractedCost,\n",
+        "  -- 3.1.33 Contracted Unit Price (Conditional)\n",
+        "  CAST(u.account_unit_price AS DECIMAL(30, 15)) AS ContractedUnitPrice,\n",
+        "  -- 3.1.34 Effective Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS EffectiveCost,\n",
+        "  -- 3.1.35 Host Provider Name (Mandatory - NEW in FOCUS 1.3)\n",
+        "  CASE u.cloud\n",
+        "    WHEN 'AWS' THEN 'Amazon Web Services'\n",
+        "    WHEN 'AZURE' THEN 'Microsoft Azure'\n",
+        "    WHEN 'GCP' THEN 'Google Cloud Platform'\n",
+        "    ELSE u.cloud\n",
+        "  END AS HostProviderName,\n",
+        "  -- 3.1.36 Invoice ID (Recommended)\n",
+        "  CAST(NULL AS STRING) AS InvoiceId,\n",
+        "  -- 3.1.37 Invoice Issuer Name (Mandatory)\n",
+        "  'Databricks' AS InvoiceIssuerName,\n",
+        "  -- 3.1.38 List Cost (Mandatory)\n",
+        "  CAST(COALESCE(u.usage_quantity * u.list_unit_price, 0) AS DECIMAL(30, 15)) AS ListCost,\n",
+        "  -- 3.1.39 List Unit Price (Conditional)\n",
+        "  CAST(u.list_unit_price AS DECIMAL(30, 15)) AS ListUnitPrice,\n",
+        "  -- 3.1.40 Pricing Category (Conditional)\n",
+        "  'Standard' AS PricingCategory,\n",
+        "  -- 3.1.41 Pricing Currency (Conditional)\n",
+        "  COALESCE(u.currency_code, 'USD') AS PricingCurrency,\n",
+        "  -- 3.1.42 Pricing Currency Contracted Unit Price (Conditional)\n",
+        "  CAST(u.account_unit_price AS DECIMAL(30, 15)) AS PricingCurrencyContractedUnitPrice,\n",
+        "  -- 3.1.43 Pricing Currency Effective Cost (Conditional)\n",
+        "  CAST(\n",
+        "    COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)\n",
+        "  ) AS PricingCurrencyEffectiveCost,\n",
+        "  -- 3.1.44 Pricing Currency List Unit Price (Conditional)\n",
+        "  CAST(u.list_unit_price AS DECIMAL(30, 15)) AS PricingCurrencyListUnitPrice,\n",
+        "  -- 3.1.45 Pricing Quantity (Mandatory)\n",
+        "  CAST(u.usage_quantity AS DECIMAL(30, 15)) AS PricingQuantity,\n",
+        "  -- 3.1.46 Pricing Unit (Mandatory)\n",
+        "  u.usage_unit AS PricingUnit,\n",
+        "  -- 3.1.47 Provider Name (DEPRECATED in FOCUS 1.3 \u2014 kept for backward compatibility)\n",
+        "  'Databricks' AS ProviderName,\n",
+        "  -- 3.1.48 Publisher Name (DEPRECATED in FOCUS 1.3 \u2014 kept for backward compatibility)\n",
+        "  'Databricks' AS PublisherName,\n",
+        "  -- 3.1.49 Region ID (Conditional)\n",
+        "  split(current_metastore(), ':')[1] AS RegionId,\n",
+        "  -- 3.1.50 Region Name (Conditional)\n",
+        "  split(current_metastore(), ':')[1] AS RegionName,\n",
+        "  -- 3.1.51 Resource ID (Conditional)\n",
+        "  CASE\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('JOBS')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.job_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('LAKEHOUSE_MONITORING')\n",
+        "    THEN\n",
+        "      COALESCE(u.custom_tags['LakehouseMonitoringTableId'], u.billing_origin_product)\n",
+        "    WHEN u.billing_origin_product IN ('PREDICTIVE_OPTIMIZATION') THEN u.billing_origin_product\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('DLT', 'ONLINE_TABLES', 'LAKEFLOW_CONNECT')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('MODEL_SERVING')\n",
+        "      AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE'\n",
+        "    THEN\n",
+        "      -- Model serving provisioned throughput backed by a classic cluster\n",
+        "      COALESCE(u.usage_metadata.cluster_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('VECTOR_SEARCH')\n",
+        "      AND (\n",
+        "        u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%'\n",
+        "        OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%'\n",
+        "      )\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('MODEL_SERVING', 'AI_FUNCTIONS', 'VECTOR_SEARCH', 'AI_GATEWAY')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.endpoint_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('DATABASE')\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATABASE'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.database_instance_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.cluster_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.catalog_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "    THEN\n",
+        "      COALESCE(u.custom_tags['Name'], u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('NETWORKING', 'AGENT_EVALUATION', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "    THEN\n",
+        "      u.billing_origin_product\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.run_name, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'AI_RUNTIME'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.ai_runtime_workload_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'CLEAN_ROOM'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.central_clean_room_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'APPS'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.app_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      -- SQL notebook run inside a Jobs/DLT pipeline context uses a Jobs Serverless Compute SKU\n",
+        "      u.billing_origin_product = 'SQL'\n",
+        "      AND (u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.warehouse_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('AGENT_BRICKS', 'SUPERVISOR_AGENT')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.agent_bricks_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.base_environment_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_QUALITY_MONITORING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.schema_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_SHARING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.sharing_materialization_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('INTERACTIVE', 'NOTEBOOKS')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.notebook_id, u.billing_origin_product)\n",
+        "    ELSE u.billing_origin_product\n",
+        "  END AS ResourceId,\n",
+        "  -- 3.1.52 Resource Name (Conditional)\n",
+        "  -- Names are resolved via system table joins (pipelines, clusters, warehouses).\n",
+        "  -- For resources without a dedicated system table, name fields from usage_metadata are used.\n",
+        "  -- Falls back to the resource ID only where the branch says so; otherwise null (FOCUS).\n",
+        "  CASE\n",
+        "    -- Usage that runs inside a pipeline context is identified by its pipeline (matches ResourceId)\n",
+        "    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%'\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH'\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%'\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE'\n",
+        "      THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)\n",
+        "    WHEN u.billing_origin_product IN ('JOBS')\n",
+        "      THEN COALESCE(u.usage_metadata.job_name, u.usage_metadata.job_id)\n",
+        "    WHEN u.billing_origin_product IN ('DLT', 'LAKEFLOW_CONNECT', 'ONLINE_TABLES')\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "      THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)\n",
+        "    WHEN u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN COALESCE(u.warehouse_name, u.usage_metadata.warehouse_id)\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_MONITORING'\n",
+        "      THEN u.custom_tags['LakehouseMonitoringTableId']\n",
+        "    WHEN u.billing_origin_product = 'DATA_QUALITY_MONITORING'\n",
+        "      THEN u.usage_metadata.schema_id\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "      THEN u.usage_metadata.catalog_id\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "      THEN u.custom_tags['Name']\n",
+        "    WHEN u.billing_origin_product IN ('MODEL_SERVING', 'AI_GATEWAY', 'AI_FUNCTIONS', 'VECTOR_SEARCH')\n",
+        "      THEN COALESCE(u.usage_metadata.endpoint_name, u.usage_metadata.endpoint_id)\n",
+        "    WHEN u.billing_origin_product = 'APPS'\n",
+        "      THEN COALESCE(u.usage_metadata.app_name, u.usage_metadata.app_id)\n",
+        "    WHEN u.billing_origin_product IN ('INTERACTIVE', 'NOTEBOOKS')\n",
+        "      THEN COALESCE(u.usage_metadata.notebook_path, u.usage_metadata.notebook_id)\n",
+        "    WHEN u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING'\n",
+        "      THEN u.usage_metadata.run_name\n",
+        "    WHEN u.billing_origin_product = 'AI_RUNTIME'\n",
+        "      THEN u.usage_metadata.ai_runtime_workload_id\n",
+        "    WHEN u.billing_origin_product = 'DATABASE'\n",
+        "      THEN u.usage_metadata.database_instance_id\n",
+        "    WHEN u.billing_origin_product IN ('AGENT_BRICKS', 'SUPERVISOR_AGENT')\n",
+        "      THEN u.usage_metadata.agent_bricks_id\n",
+        "    WHEN u.billing_origin_product = 'CLEAN_ROOM'\n",
+        "      THEN u.usage_metadata.central_clean_room_id\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "      THEN u.usage_metadata.base_environment_id\n",
+        "    WHEN u.billing_origin_product = 'DATA_SHARING'\n",
+        "      THEN u.usage_metadata.sharing_materialization_id\n",
+        "    -- No display name available: FOCUS requires null rather than a generated label\n",
+        "    ELSE NULL\n",
+        "  END AS ResourceName,\n",
+        "  -- 3.1.53 Resource Type (Conditional)\n",
+        "  CASE\n",
+        "    -- Same exceptions as ResourceId: usage that runs inside a pipeline or on a cluster\n",
+        "    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH'\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')\n",
+        "      THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE' THEN 'Cluster'\n",
+        "    WHEN u.billing_origin_product = 'JOBS' THEN 'Job'\n",
+        "    WHEN u.billing_origin_product = 'DLT' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT' THEN 'LakeFlow Connect'\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE' THEN 'Cluster'\n",
+        "    WHEN u.billing_origin_product = 'INTERACTIVE' THEN 'Compute'\n",
+        "    WHEN u.billing_origin_product = 'NOTEBOOKS' THEN 'Notebook'\n",
+        "    WHEN u.billing_origin_product = 'SQL' THEN 'SQL Warehouse'\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' THEN 'Model Serving Endpoint'\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH' THEN 'Vector Search Endpoint'\n",
+        "    WHEN u.billing_origin_product = 'AI_GATEWAY' THEN 'AI Gateway'\n",
+        "    WHEN u.billing_origin_product = 'AI_FUNCTIONS' THEN 'AI Function'\n",
+        "    WHEN u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING' THEN 'Foundation Model Training Run'\n",
+        "    WHEN u.billing_origin_product = 'AGENT_EVALUATION' THEN 'Agent Evaluation'\n",
+        "    WHEN u.billing_origin_product = 'AGENT_BRICKS' THEN 'Agent'\n",
+        "    WHEN u.billing_origin_product = 'SUPERVISOR_AGENT' THEN 'Agent'\n",
+        "    WHEN u.billing_origin_product = 'GENIE' THEN 'Genie Agent'\n",
+        "    WHEN u.billing_origin_product = 'FEATURE_STORE' THEN 'Feature Store'\n",
+        "    WHEN u.billing_origin_product = 'AI_RUNTIME' THEN 'AI Runtime Workload'\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' THEN 'Database Instance'\n",
+        "    WHEN u.billing_origin_product = 'LAKEBASE' THEN 'Database Project'\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_REAL_TIME' THEN 'Real-Time Workload'\n",
+        "    WHEN u.billing_origin_product = 'ONLINE_TABLES' THEN 'Online Table'\n",
+        "    WHEN u.billing_origin_product = 'DEFAULT_STORAGE' THEN 'Storage'\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_MONITORING' THEN 'Lakehouse Monitoring'\n",
+        "    WHEN u.billing_origin_product = 'DATA_QUALITY_MONITORING' THEN 'Data Quality Monitor'\n",
+        "    WHEN u.billing_origin_product = 'PREDICTIVE_OPTIMIZATION' THEN 'Predictive Optimization'\n",
+        "    WHEN u.billing_origin_product = 'CLEAN_ROOM' THEN 'Clean Room'\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION' THEN 'Data Classification'\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL' THEN 'Access Control Policy'\n",
+        "    WHEN u.billing_origin_product = 'NETWORKING' THEN 'Networking'\n",
+        "    WHEN u.billing_origin_product = 'SHARED_SERVERLESS_COMPUTE' THEN 'Serverless Compute'\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS' THEN 'Base Environment'\n",
+        "    WHEN u.billing_origin_product = 'APPS' THEN 'Application'\n",
+        "    WHEN u.billing_origin_product = 'DATA_SHARING' THEN 'Data Share'\n",
+        "    WHEN u.billing_origin_product = 'DISASTER_RECOVERY' THEN 'Disaster Recovery'\n",
+        "    ELSE COALESCE(u.billing_origin_product, 'Other')\n",
+        "  END AS ResourceType,\n",
+        "  -- 3.1.54 Service Category (Mandatory)\n",
+        "  CASE\n",
+        "    -- Compute\n",
+        "    WHEN u.billing_origin_product IN ('ALL_PURPOSE', 'INTERACTIVE', 'NOTEBOOKS', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "      THEN 'Compute'\n",
+        "    -- Analytics\n",
+        "    WHEN u.billing_origin_product IN ('JOBS', 'DLT')\n",
+        "      THEN 'Analytics'\n",
+        "    -- AI and Machine Learning\n",
+        "    WHEN u.billing_origin_product IN (\n",
+        "      'MODEL_SERVING',\n",
+        "      'VECTOR_SEARCH',\n",
+        "      'FOUNDATION_MODEL_TRAINING',\n",
+        "      'AGENT_EVALUATION',\n",
+        "      'AI_GATEWAY',\n",
+        "      'AI_FUNCTIONS',\n",
+        "      'AGENT_BRICKS',\n",
+        "      'AI_RUNTIME',\n",
+        "      'SUPERVISOR_AGENT',\n",
+        "      'GENIE',\n",
+        "      'FEATURE_STORE'\n",
+        "    )\n",
+        "      THEN 'AI and Machine Learning'\n",
+        "    -- Storage\n",
+        "    WHEN u.billing_origin_product IN ('DEFAULT_STORAGE')\n",
+        "      THEN 'Storage'\n",
+        "    -- Databases\n",
+        "    WHEN u.billing_origin_product IN ('DATABASE', 'LAKEBASE', 'ONLINE_TABLES', 'SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN 'Databases'\n",
+        "    -- Management and Governance\n",
+        "    WHEN u.billing_origin_product IN (\n",
+        "      'LAKEHOUSE_MONITORING',\n",
+        "      'DATA_QUALITY_MONITORING',\n",
+        "      'PREDICTIVE_OPTIMIZATION',\n",
+        "      'CLEAN_ROOM',\n",
+        "      'DATA_SHARING',\n",
+        "      'DISASTER_RECOVERY'\n",
+        "    )\n",
+        "      THEN 'Management and Governance'\n",
+        "    -- Security\n",
+        "    WHEN u.billing_origin_product IN ('FINE_GRAINED_ACCESS_CONTROL', 'DATA_CLASSIFICATION')\n",
+        "      THEN 'Security'\n",
+        "    -- Networking\n",
+        "    WHEN u.billing_origin_product IN ('NETWORKING')\n",
+        "      THEN 'Networking'\n",
+        "    -- Integration\n",
+        "    WHEN u.billing_origin_product IN ('LAKEFLOW_CONNECT')\n",
+        "      THEN 'Integration'\n",
+        "    -- Developer Tools\n",
+        "    WHEN u.billing_origin_product IN ('BASE_ENVIRONMENTS')\n",
+        "      THEN 'Developer Tools'\n",
+        "    -- Web\n",
+        "    WHEN u.billing_origin_product IN ('APPS')\n",
+        "      THEN 'Web'\n",
+        "    ELSE 'Other'\n",
+        "  END AS ServiceCategory,\n",
+        "  -- 3.1.55 Service Name (Mandatory)\n",
+        "  u.billing_origin_product AS ServiceName,\n",
+        "  -- 3.1.56 Service Provider Name (Mandatory - NEW in FOCUS 1.3)\n",
+        "  'Databricks' AS ServiceProviderName,\n",
+        "  -- 3.1.57 Service Subcategory (Recommended)\n",
+        "  CASE\n",
+        "    -- Compute\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "      THEN 'Virtual Machines'\n",
+        "    WHEN u.billing_origin_product = 'INTERACTIVE'\n",
+        "      THEN\n",
+        "        CASE\n",
+        "          WHEN upper(u.sku_name) LIKE '%SERVERLESS%' THEN 'Serverless Compute'\n",
+        "          ELSE 'Virtual Machines'\n",
+        "        END\n",
+        "    WHEN u.billing_origin_product IN ('NOTEBOOKS', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "      THEN 'Serverless Compute'\n",
+        "    -- Analytics\n",
+        "    WHEN u.billing_origin_product IN ('JOBS', 'DLT')\n",
+        "      THEN 'Data Processing'\n",
+        "    -- AI and Machine Learning\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING'\n",
+        "      THEN 'AI Platforms'\n",
+        "    WHEN u.billing_origin_product IN ('FOUNDATION_MODEL_TRAINING', 'AGENT_BRICKS', 'AI_RUNTIME', 'SUPERVISOR_AGENT', 'GENIE')\n",
+        "      THEN 'Generative AI'\n",
+        "    WHEN u.billing_origin_product = 'FEATURE_STORE'\n",
+        "      THEN 'Machine Learning'\n",
+        "    WHEN u.billing_origin_product IN ('AI_GATEWAY', 'AI_FUNCTIONS')\n",
+        "      THEN 'AI Platforms'\n",
+        "    WHEN u.billing_origin_product IN ('VECTOR_SEARCH', 'AGENT_EVALUATION')\n",
+        "      THEN 'Other (AI and Machine Learning)'\n",
+        "    -- Storage\n",
+        "    WHEN u.billing_origin_product = 'DEFAULT_STORAGE'\n",
+        "      THEN 'Object Storage'\n",
+        "    -- Databases\n",
+        "    WHEN u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN 'Data Warehouses'\n",
+        "    WHEN u.billing_origin_product IN ('DATABASE', 'LAKEBASE', 'ONLINE_TABLES')\n",
+        "      THEN 'Relational Databases'\n",
+        "    -- Management and Governance\n",
+        "    WHEN u.billing_origin_product IN ('LAKEHOUSE_MONITORING', 'DATA_QUALITY_MONITORING')\n",
+        "      THEN 'Observability'\n",
+        "    WHEN u.billing_origin_product = 'PREDICTIVE_OPTIMIZATION'\n",
+        "      THEN 'Cost Management'\n",
+        "    WHEN u.billing_origin_product = 'DISASTER_RECOVERY'\n",
+        "      THEN 'Disaster Recovery'\n",
+        "    WHEN u.billing_origin_product IN ('CLEAN_ROOM', 'DATA_SHARING')\n",
+        "      THEN 'Other (Management and Governance)'\n",
+        "    -- Security\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "      THEN 'Security Posture Management'\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "      THEN 'Other (Security)'\n",
+        "    -- Networking\n",
+        "    WHEN u.billing_origin_product = 'NETWORKING'\n",
+        "      THEN 'Network Connectivity'\n",
+        "    -- Integration\n",
+        "    WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT'\n",
+        "      THEN 'Other (Integration)'\n",
+        "    -- Developer Tools\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "      THEN 'Development Environments'\n",
+        "    -- Web\n",
+        "    WHEN u.billing_origin_product = 'APPS'\n",
+        "      THEN 'Application Platforms'\n",
+        "    ELSE 'Other (Other)'\n",
+        "  END AS ServiceSubcategory,\n",
+        "  -- 3.1.58 SKU ID (Conditional)\n",
+        "  u.sku_name AS SkuId,\n",
+        "  -- 3.1.59 SKU Meter (Conditional)\n",
+        "  u.usage_type AS SkuMeter,\n",
+        "  -- 3.1.60 SKU Price Details (Conditional)\n",
+        "  to_json(\n",
+        "    map_from_entries(\n",
+        "      filter(\n",
+        "        transform(\n",
+        "          map_entries(from_json(to_json(u.product_features), 'map<string, string>')),\n",
+        "          e -> named_struct('key', concat('x_', e.key), 'value', e.value)\n",
+        "        ),\n",
+        "        kv -> kv.value IS NOT NULL\n",
+        "      )\n",
+        "    )\n",
+        "  ) AS SkuPriceDetails,\n",
+        "  -- 3.1.61 SKU Price ID (Conditional)\n",
+        "  u.sku_name AS SkuPriceId,\n",
+        "  -- 3.1.62 Sub Account ID (Conditional)\n",
+        "  u.workspace_id AS SubAccountId,\n",
+        "  -- 3.1.63 Sub Account Name (Conditional)\n",
+        "  u.workspace_name AS SubAccountName,\n",
+        "  -- 3.1.64 Sub Account Type (Conditional)\n",
+        "  'Workspace' AS SubAccountType,\n",
+        "  -- 3.1.65 Tags (Conditional)\n",
+        "  u.custom_tags AS Tags\n",
+        "FROM\n",
+        "  usage_with_pricing u\n",
+        ") AS focus\n",
+        "\n",
+        ") AS f\n",
+        "GROUP BY ALL\n",
+        "ORDER BY charge_date\n"
+      ],
+      "parameters": [
+        {
+          "keyword": "account_prices",
+          "displayName": "Account prices table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "system.billing.list_prices"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_resources",
+      "displayName": "Top resources",
+      "queryLines": [
+        "SELECT ServiceProviderName, SubAccountId, SubAccountLabel AS SubAccountName,\n",
+        "ServiceCategory, ResourceType,\n",
+        "coalesce(ResourceName, ResourceId) AS ResourceName, ResourceId, ServiceName,\n",
+        "SUM(EffectiveCost) AS effective_cost,\n",
+        "MIN(CAST(ChargePeriodStart AS DATE)) AS first_seen,\n",
+        "MAX(CAST(ChargePeriodStart AS DATE)) AS last_seen\n",
+        "FROM (\n",
+        "SELECT *, CASE WHEN min(SubAccountId) OVER (PARTITION BY coalesce(SubAccountName, SubAccountId)) <> max(SubAccountId) OVER (PARTITION BY coalesce(SubAccountName, SubAccountId)) THEN concat(coalesce(SubAccountName, SubAccountId), ' (', SubAccountId, ')') ELSE coalesce(SubAccountName, SubAccountId) END AS SubAccountLabel\n",
+        "FROM (\n",
+        "-- Databricks System Tables to FOCUS 1.3 Mapping Query\n",
+        "-- Compatible with Databricks SQL and Unity Catalog\n",
+        "-- Specification: https://focus.finops.org/focus-specification/v1-3/\n",
+        "\n",
+        "-- Usage: Replace :account_prices with your account-level prices table path.\n",
+        "--        If you are not in the Account Prices Preview, use system.billing.list_prices.\n",
+        "--        If you are in the Account Prices Preview (AWS/GCP only), use system.billing.account_prices.\n",
+        "WITH pipeline_names AS (\n",
+        "  -- Latest known name per pipeline (system.lakeflow.pipelines is an SCD table)\n",
+        "  SELECT account_id, workspace_id, pipeline_id, name AS pipeline_name\n",
+        "  FROM system.lakeflow.pipelines\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, pipeline_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "cluster_names AS (\n",
+        "  -- Latest known name per cluster\n",
+        "  SELECT account_id, workspace_id, cluster_id, cluster_name\n",
+        "  FROM system.compute.clusters\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, cluster_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "warehouse_names AS (\n",
+        "  -- Latest known name per SQL warehouse\n",
+        "  SELECT account_id, workspace_id, warehouse_id, warehouse_name\n",
+        "  FROM system.compute.warehouses\n",
+        "  QUALIFY ROW_NUMBER() OVER (\n",
+        "    PARTITION BY account_id, workspace_id, warehouse_id ORDER BY change_time DESC\n",
+        "  ) = 1\n",
+        "),\n",
+        "list_prices as (\n",
+        "  select *\n",
+        "  from system.billing.list_prices\n",
+        "  where currency_code = 'USD'\n",
+        "),\n",
+        "account_prices as (\n",
+        "  select *\n",
+        "  from IDENTIFIER(:account_prices)\n",
+        "  where currency_code = 'USD'\n",
+        "),\n",
+        "usage_with_pricing AS (\n",
+        "  SELECT\n",
+        "    u.record_id,\n",
+        "    u.account_id,\n",
+        "    u.workspace_id,\n",
+        "    w.workspace_name,\n",
+        "    u.sku_name,\n",
+        "    u.cloud,\n",
+        "    u.usage_start_time,\n",
+        "    u.usage_end_time,\n",
+        "    u.usage_date,\n",
+        "    u.usage_quantity,\n",
+        "    u.usage_unit,\n",
+        "    u.usage_type,\n",
+        "    u.custom_tags,\n",
+        "    u.usage_metadata,\n",
+        "    u.product_features,\n",
+        "    u.billing_origin_product,\n",
+        "    -- Resource names from system tables\n",
+        "    pip.pipeline_name,\n",
+        "    cl.cluster_name,\n",
+        "    wh.warehouse_name,\n",
+        "    -- Join pricing to get list rates\n",
+        "    lp.currency_code,\n",
+        "    lp.price_start_time,\n",
+        "    CAST(lp.pricing.default AS DECIMAL(30, 15)) AS list_unit_price,\n",
+        "    CAST(ap.pricing.default AS DECIMAL(30, 15)) AS account_unit_price\n",
+        "  FROM\n",
+        "    system.billing.usage u\n",
+        "      LEFT JOIN list_prices lp\n",
+        "        ON u.sku_name = lp.sku_name\n",
+        "        AND u.usage_unit = lp.usage_unit\n",
+        "        AND u.account_id = lp.account_id\n",
+        "        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)\n",
+        "        AND u.cloud = lp.cloud\n",
+        "        AND u.usage_end_time >= lp.price_start_time\n",
+        "        AND (lp.price_end_time IS NULL OR u.usage_end_time < lp.price_end_time)\n",
+        "      LEFT JOIN account_prices ap\n",
+        "        ON u.sku_name = ap.sku_name\n",
+        "        AND u.usage_unit = ap.usage_unit\n",
+        "        AND u.account_id = ap.account_id\n",
+        "        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)\n",
+        "        AND u.cloud = ap.cloud\n",
+        "        AND u.usage_end_time >= ap.price_start_time\n",
+        "        AND (ap.price_end_time IS NULL OR u.usage_end_time < ap.price_end_time)\n",
+        "      LEFT JOIN system.access.workspaces_latest w\n",
+        "        ON u.account_id = w.account_id\n",
+        "        AND u.workspace_id = w.workspace_id\n",
+        "      LEFT JOIN pipeline_names pip\n",
+        "        ON u.account_id = pip.account_id\n",
+        "        AND u.workspace_id = pip.workspace_id\n",
+        "        AND u.usage_metadata.dlt_pipeline_id = pip.pipeline_id\n",
+        "      LEFT JOIN cluster_names cl\n",
+        "        ON u.account_id = cl.account_id\n",
+        "        AND u.workspace_id = cl.workspace_id\n",
+        "        AND u.usage_metadata.cluster_id = cl.cluster_id\n",
+        "      LEFT JOIN warehouse_names wh\n",
+        "        ON u.account_id = wh.account_id\n",
+        "        AND u.workspace_id = wh.workspace_id\n",
+        "        AND u.usage_metadata.warehouse_id = wh.warehouse_id\n",
+        ")\n",
+        "SELECT\n",
+        "  -- 3.1.1 Allocated Method ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedMethodId,\n",
+        "  -- 3.1.2 Allocated Method Details (Recommended)\n",
+        "  CAST(NULL AS STRING) AS AllocatedMethodDetails,\n",
+        "  -- 3.1.3 Allocated Resource ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedResourceId,\n",
+        "  -- 3.1.4 Allocated Resource Name (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedResourceName,\n",
+        "  -- 3.1.5 Allocated Tags (Conditional)\n",
+        "  CAST(NULL AS STRING) AS AllocatedTags,\n",
+        "  -- 3.1.6 Availability Zone (Recommended)\n",
+        "  CAST(NULL AS STRING) AS AvailabilityZone,\n",
+        "  -- 3.1.7 Billed Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS BilledCost,\n",
+        "  -- 3.1.8 Billing Account ID (Mandatory)\n",
+        "  u.account_id AS BillingAccountId,\n",
+        "  -- 3.1.9 Billing Account Name (Mandatory)\n",
+        "  u.account_id AS BillingAccountName,\n",
+        "  -- 3.1.10 Billing Account Type (Conditional)\n",
+        "  CAST(NULL AS STRING) AS BillingAccountType,\n",
+        "  -- 3.1.11 Billing Currency (Mandatory)\n",
+        "  COALESCE(u.currency_code, 'USD') AS BillingCurrency,\n",
+        "  -- 3.1.12 Billing Period End (Mandatory) \u2014 exclusive end of the calendar month\n",
+        "  DATE_TRUNC('MONTH', u.usage_date)\n",
+        "  + INTERVAL 1 MONTH AS BillingPeriodEnd,\n",
+        "  -- 3.1.13 Billing Period Start (Mandatory)\n",
+        "  DATE_TRUNC('MONTH', u.usage_date) AS BillingPeriodStart,\n",
+        "  -- 3.1.14 Capacity Reservation ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CapacityReservationId,\n",
+        "  -- 3.1.15 Capacity Reservation Status (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CapacityReservationStatus,\n",
+        "  -- 3.1.16 Charge Category (Mandatory)\n",
+        "  'Usage' AS ChargeCategory,\n",
+        "  -- 3.1.17 Charge Class (Mandatory)\n",
+        "  CAST(NULL AS STRING) AS ChargeClass,\n",
+        "  -- 3.1.18 Charge Description (Mandatory)\n",
+        "  u.sku_name AS ChargeDescription,\n",
+        "  -- 3.1.19 Charge Frequency (Recommended)\n",
+        "  'Usage-Based' AS ChargeFrequency,\n",
+        "  -- 3.1.20 Charge Period End (Mandatory)\n",
+        "  u.usage_end_time AS ChargePeriodEnd,\n",
+        "  -- 3.1.21 Charge Period Start (Mandatory)\n",
+        "  u.usage_start_time AS ChargePeriodStart,\n",
+        "  -- 3.1.22 Commitment Discount Category (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountCategory,\n",
+        "  -- 3.1.23 Commitment Discount ID (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountId,\n",
+        "  -- 3.1.24 Commitment Discount Name (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountName,\n",
+        "  -- 3.1.25 Commitment Discount Quantity (Conditional)\n",
+        "  CAST(NULL AS DECIMAL(30, 15)) AS CommitmentDiscountQuantity,\n",
+        "  -- 3.1.26 Commitment Discount Status (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountStatus,\n",
+        "  -- 3.1.27 Commitment Discount Type (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountType,\n",
+        "  -- 3.1.28 Commitment Discount Unit (Conditional)\n",
+        "  CAST(NULL AS STRING) AS CommitmentDiscountUnit,\n",
+        "  -- 3.1.29 Consumed Quantity (Conditional)\n",
+        "  CAST(u.usage_quantity AS DECIMAL(30, 15)) AS ConsumedQuantity,\n",
+        "  -- 3.1.30 Consumed Unit (Conditional)\n",
+        "  u.usage_unit AS ConsumedUnit,\n",
+        "  -- 3.1.31 Contract Applied (Conditional)\n",
+        "  CAST(NULL AS STRING) AS ContractApplied,\n",
+        "  -- 3.1.32 Contracted Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS ContractedCost,\n",
+        "  -- 3.1.33 Contracted Unit Price (Conditional)\n",
+        "  CAST(u.account_unit_price AS DECIMAL(30, 15)) AS ContractedUnitPrice,\n",
+        "  -- 3.1.34 Effective Cost (Mandatory)\n",
+        "  CAST(COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)) AS EffectiveCost,\n",
+        "  -- 3.1.35 Host Provider Name (Mandatory - NEW in FOCUS 1.3)\n",
+        "  CASE u.cloud\n",
+        "    WHEN 'AWS' THEN 'Amazon Web Services'\n",
+        "    WHEN 'AZURE' THEN 'Microsoft Azure'\n",
+        "    WHEN 'GCP' THEN 'Google Cloud Platform'\n",
+        "    ELSE u.cloud\n",
+        "  END AS HostProviderName,\n",
+        "  -- 3.1.36 Invoice ID (Recommended)\n",
+        "  CAST(NULL AS STRING) AS InvoiceId,\n",
+        "  -- 3.1.37 Invoice Issuer Name (Mandatory)\n",
+        "  'Databricks' AS InvoiceIssuerName,\n",
+        "  -- 3.1.38 List Cost (Mandatory)\n",
+        "  CAST(COALESCE(u.usage_quantity * u.list_unit_price, 0) AS DECIMAL(30, 15)) AS ListCost,\n",
+        "  -- 3.1.39 List Unit Price (Conditional)\n",
+        "  CAST(u.list_unit_price AS DECIMAL(30, 15)) AS ListUnitPrice,\n",
+        "  -- 3.1.40 Pricing Category (Conditional)\n",
+        "  'Standard' AS PricingCategory,\n",
+        "  -- 3.1.41 Pricing Currency (Conditional)\n",
+        "  COALESCE(u.currency_code, 'USD') AS PricingCurrency,\n",
+        "  -- 3.1.42 Pricing Currency Contracted Unit Price (Conditional)\n",
+        "  CAST(u.account_unit_price AS DECIMAL(30, 15)) AS PricingCurrencyContractedUnitPrice,\n",
+        "  -- 3.1.43 Pricing Currency Effective Cost (Conditional)\n",
+        "  CAST(\n",
+        "    COALESCE(usage_quantity * account_unit_price, 0) AS DECIMAL(30, 15)\n",
+        "  ) AS PricingCurrencyEffectiveCost,\n",
+        "  -- 3.1.44 Pricing Currency List Unit Price (Conditional)\n",
+        "  CAST(u.list_unit_price AS DECIMAL(30, 15)) AS PricingCurrencyListUnitPrice,\n",
+        "  -- 3.1.45 Pricing Quantity (Mandatory)\n",
+        "  CAST(u.usage_quantity AS DECIMAL(30, 15)) AS PricingQuantity,\n",
+        "  -- 3.1.46 Pricing Unit (Mandatory)\n",
+        "  u.usage_unit AS PricingUnit,\n",
+        "  -- 3.1.47 Provider Name (DEPRECATED in FOCUS 1.3 \u2014 kept for backward compatibility)\n",
+        "  'Databricks' AS ProviderName,\n",
+        "  -- 3.1.48 Publisher Name (DEPRECATED in FOCUS 1.3 \u2014 kept for backward compatibility)\n",
+        "  'Databricks' AS PublisherName,\n",
+        "  -- 3.1.49 Region ID (Conditional)\n",
+        "  split(current_metastore(), ':')[1] AS RegionId,\n",
+        "  -- 3.1.50 Region Name (Conditional)\n",
+        "  split(current_metastore(), ':')[1] AS RegionName,\n",
+        "  -- 3.1.51 Resource ID (Conditional)\n",
+        "  CASE\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('JOBS')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.job_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('LAKEHOUSE_MONITORING')\n",
+        "    THEN\n",
+        "      COALESCE(u.custom_tags['LakehouseMonitoringTableId'], u.billing_origin_product)\n",
+        "    WHEN u.billing_origin_product IN ('PREDICTIVE_OPTIMIZATION') THEN u.billing_origin_product\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('DLT', 'ONLINE_TABLES', 'LAKEFLOW_CONNECT')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('MODEL_SERVING')\n",
+        "      AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE'\n",
+        "    THEN\n",
+        "      -- Model serving provisioned throughput backed by a classic cluster\n",
+        "      COALESCE(u.usage_metadata.cluster_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('VECTOR_SEARCH')\n",
+        "      AND (\n",
+        "        u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%'\n",
+        "        OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%'\n",
+        "      )\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('MODEL_SERVING', 'AI_FUNCTIONS', 'VECTOR_SEARCH', 'AI_GATEWAY')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.endpoint_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('DATABASE')\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATABASE'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.database_instance_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.cluster_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.catalog_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "    THEN\n",
+        "      COALESCE(u.custom_tags['Name'], u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('NETWORKING', 'AGENT_EVALUATION', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "    THEN\n",
+        "      u.billing_origin_product\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.run_name, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'AI_RUNTIME'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.ai_runtime_workload_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'CLEAN_ROOM'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.central_clean_room_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'APPS'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.app_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      -- SQL notebook run inside a Jobs/DLT pipeline context uses a Jobs Serverless Compute SKU\n",
+        "      u.billing_origin_product = 'SQL'\n",
+        "      AND (u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.dlt_pipeline_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.warehouse_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('AGENT_BRICKS', 'SUPERVISOR_AGENT')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.agent_bricks_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.base_environment_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_QUALITY_MONITORING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.schema_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product = 'DATA_SHARING'\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.sharing_materialization_id, u.billing_origin_product)\n",
+        "    WHEN\n",
+        "      u.billing_origin_product IN ('INTERACTIVE', 'NOTEBOOKS')\n",
+        "    THEN\n",
+        "      COALESCE(u.usage_metadata.notebook_id, u.billing_origin_product)\n",
+        "    ELSE u.billing_origin_product\n",
+        "  END AS ResourceId,\n",
+        "  -- 3.1.52 Resource Name (Conditional)\n",
+        "  -- Names are resolved via system table joins (pipelines, clusters, warehouses).\n",
+        "  -- For resources without a dedicated system table, name fields from usage_metadata are used.\n",
+        "  -- Falls back to the resource ID only where the branch says so; otherwise null (FOCUS).\n",
+        "  CASE\n",
+        "    -- Usage that runs inside a pipeline context is identified by its pipeline (matches ResourceId)\n",
+        "    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%'\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH'\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%'\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE'\n",
+        "      THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)\n",
+        "    WHEN u.billing_origin_product IN ('JOBS')\n",
+        "      THEN COALESCE(u.usage_metadata.job_name, u.usage_metadata.job_id)\n",
+        "    WHEN u.billing_origin_product IN ('DLT', 'LAKEFLOW_CONNECT', 'ONLINE_TABLES')\n",
+        "      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "      THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)\n",
+        "    WHEN u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN COALESCE(u.warehouse_name, u.usage_metadata.warehouse_id)\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_MONITORING'\n",
+        "      THEN u.custom_tags['LakehouseMonitoringTableId']\n",
+        "    WHEN u.billing_origin_product = 'DATA_QUALITY_MONITORING'\n",
+        "      THEN u.usage_metadata.schema_id\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "      THEN u.usage_metadata.catalog_id\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "      THEN u.custom_tags['Name']\n",
+        "    WHEN u.billing_origin_product IN ('MODEL_SERVING', 'AI_GATEWAY', 'AI_FUNCTIONS', 'VECTOR_SEARCH')\n",
+        "      THEN COALESCE(u.usage_metadata.endpoint_name, u.usage_metadata.endpoint_id)\n",
+        "    WHEN u.billing_origin_product = 'APPS'\n",
+        "      THEN COALESCE(u.usage_metadata.app_name, u.usage_metadata.app_id)\n",
+        "    WHEN u.billing_origin_product IN ('INTERACTIVE', 'NOTEBOOKS')\n",
+        "      THEN COALESCE(u.usage_metadata.notebook_path, u.usage_metadata.notebook_id)\n",
+        "    WHEN u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING'\n",
+        "      THEN u.usage_metadata.run_name\n",
+        "    WHEN u.billing_origin_product = 'AI_RUNTIME'\n",
+        "      THEN u.usage_metadata.ai_runtime_workload_id\n",
+        "    WHEN u.billing_origin_product = 'DATABASE'\n",
+        "      THEN u.usage_metadata.database_instance_id\n",
+        "    WHEN u.billing_origin_product IN ('AGENT_BRICKS', 'SUPERVISOR_AGENT')\n",
+        "      THEN u.usage_metadata.agent_bricks_id\n",
+        "    WHEN u.billing_origin_product = 'CLEAN_ROOM'\n",
+        "      THEN u.usage_metadata.central_clean_room_id\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "      THEN u.usage_metadata.base_environment_id\n",
+        "    WHEN u.billing_origin_product = 'DATA_SHARING'\n",
+        "      THEN u.usage_metadata.sharing_materialization_id\n",
+        "    -- No display name available: FOCUS requires null rather than a generated label\n",
+        "    ELSE NULL\n",
+        "  END AS ResourceName,\n",
+        "  -- 3.1.53 Resource Type (Conditional)\n",
+        "  CASE\n",
+        "    -- Same exceptions as ResourceId: usage that runs inside a pipeline or on a cluster\n",
+        "    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH'\n",
+        "      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')\n",
+        "      THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE' THEN 'Cluster'\n",
+        "    WHEN u.billing_origin_product = 'JOBS' THEN 'Job'\n",
+        "    WHEN u.billing_origin_product = 'DLT' THEN 'Spark Declarative Pipeline'\n",
+        "    WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT' THEN 'LakeFlow Connect'\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE' THEN 'Cluster'\n",
+        "    WHEN u.billing_origin_product = 'INTERACTIVE' THEN 'Compute'\n",
+        "    WHEN u.billing_origin_product = 'NOTEBOOKS' THEN 'Notebook'\n",
+        "    WHEN u.billing_origin_product = 'SQL' THEN 'SQL Warehouse'\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING' THEN 'Model Serving Endpoint'\n",
+        "    WHEN u.billing_origin_product = 'VECTOR_SEARCH' THEN 'Vector Search Endpoint'\n",
+        "    WHEN u.billing_origin_product = 'AI_GATEWAY' THEN 'AI Gateway'\n",
+        "    WHEN u.billing_origin_product = 'AI_FUNCTIONS' THEN 'AI Function'\n",
+        "    WHEN u.billing_origin_product = 'FOUNDATION_MODEL_TRAINING' THEN 'Foundation Model Training Run'\n",
+        "    WHEN u.billing_origin_product = 'AGENT_EVALUATION' THEN 'Agent Evaluation'\n",
+        "    WHEN u.billing_origin_product = 'AGENT_BRICKS' THEN 'Agent'\n",
+        "    WHEN u.billing_origin_product = 'SUPERVISOR_AGENT' THEN 'Agent'\n",
+        "    WHEN u.billing_origin_product = 'GENIE' THEN 'Genie Agent'\n",
+        "    WHEN u.billing_origin_product = 'FEATURE_STORE' THEN 'Feature Store'\n",
+        "    WHEN u.billing_origin_product = 'AI_RUNTIME' THEN 'AI Runtime Workload'\n",
+        "    WHEN u.billing_origin_product = 'DATABASE' THEN 'Database Instance'\n",
+        "    WHEN u.billing_origin_product = 'LAKEBASE' THEN 'Database Project'\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_REAL_TIME' THEN 'Real-Time Workload'\n",
+        "    WHEN u.billing_origin_product = 'ONLINE_TABLES' THEN 'Online Table'\n",
+        "    WHEN u.billing_origin_product = 'DEFAULT_STORAGE' THEN 'Storage'\n",
+        "    WHEN u.billing_origin_product = 'LAKEHOUSE_MONITORING' THEN 'Lakehouse Monitoring'\n",
+        "    WHEN u.billing_origin_product = 'DATA_QUALITY_MONITORING' THEN 'Data Quality Monitor'\n",
+        "    WHEN u.billing_origin_product = 'PREDICTIVE_OPTIMIZATION' THEN 'Predictive Optimization'\n",
+        "    WHEN u.billing_origin_product = 'CLEAN_ROOM' THEN 'Clean Room'\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION' THEN 'Data Classification'\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL' THEN 'Access Control Policy'\n",
+        "    WHEN u.billing_origin_product = 'NETWORKING' THEN 'Networking'\n",
+        "    WHEN u.billing_origin_product = 'SHARED_SERVERLESS_COMPUTE' THEN 'Serverless Compute'\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS' THEN 'Base Environment'\n",
+        "    WHEN u.billing_origin_product = 'APPS' THEN 'Application'\n",
+        "    WHEN u.billing_origin_product = 'DATA_SHARING' THEN 'Data Share'\n",
+        "    WHEN u.billing_origin_product = 'DISASTER_RECOVERY' THEN 'Disaster Recovery'\n",
+        "    ELSE COALESCE(u.billing_origin_product, 'Other')\n",
+        "  END AS ResourceType,\n",
+        "  -- 3.1.54 Service Category (Mandatory)\n",
+        "  CASE\n",
+        "    -- Compute\n",
+        "    WHEN u.billing_origin_product IN ('ALL_PURPOSE', 'INTERACTIVE', 'NOTEBOOKS', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "      THEN 'Compute'\n",
+        "    -- Analytics\n",
+        "    WHEN u.billing_origin_product IN ('JOBS', 'DLT')\n",
+        "      THEN 'Analytics'\n",
+        "    -- AI and Machine Learning\n",
+        "    WHEN u.billing_origin_product IN (\n",
+        "      'MODEL_SERVING',\n",
+        "      'VECTOR_SEARCH',\n",
+        "      'FOUNDATION_MODEL_TRAINING',\n",
+        "      'AGENT_EVALUATION',\n",
+        "      'AI_GATEWAY',\n",
+        "      'AI_FUNCTIONS',\n",
+        "      'AGENT_BRICKS',\n",
+        "      'AI_RUNTIME',\n",
+        "      'SUPERVISOR_AGENT',\n",
+        "      'GENIE',\n",
+        "      'FEATURE_STORE'\n",
+        "    )\n",
+        "      THEN 'AI and Machine Learning'\n",
+        "    -- Storage\n",
+        "    WHEN u.billing_origin_product IN ('DEFAULT_STORAGE')\n",
+        "      THEN 'Storage'\n",
+        "    -- Databases\n",
+        "    WHEN u.billing_origin_product IN ('DATABASE', 'LAKEBASE', 'ONLINE_TABLES', 'SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN 'Databases'\n",
+        "    -- Management and Governance\n",
+        "    WHEN u.billing_origin_product IN (\n",
+        "      'LAKEHOUSE_MONITORING',\n",
+        "      'DATA_QUALITY_MONITORING',\n",
+        "      'PREDICTIVE_OPTIMIZATION',\n",
+        "      'CLEAN_ROOM',\n",
+        "      'DATA_SHARING',\n",
+        "      'DISASTER_RECOVERY'\n",
+        "    )\n",
+        "      THEN 'Management and Governance'\n",
+        "    -- Security\n",
+        "    WHEN u.billing_origin_product IN ('FINE_GRAINED_ACCESS_CONTROL', 'DATA_CLASSIFICATION')\n",
+        "      THEN 'Security'\n",
+        "    -- Networking\n",
+        "    WHEN u.billing_origin_product IN ('NETWORKING')\n",
+        "      THEN 'Networking'\n",
+        "    -- Integration\n",
+        "    WHEN u.billing_origin_product IN ('LAKEFLOW_CONNECT')\n",
+        "      THEN 'Integration'\n",
+        "    -- Developer Tools\n",
+        "    WHEN u.billing_origin_product IN ('BASE_ENVIRONMENTS')\n",
+        "      THEN 'Developer Tools'\n",
+        "    -- Web\n",
+        "    WHEN u.billing_origin_product IN ('APPS')\n",
+        "      THEN 'Web'\n",
+        "    ELSE 'Other'\n",
+        "  END AS ServiceCategory,\n",
+        "  -- 3.1.55 Service Name (Mandatory)\n",
+        "  u.billing_origin_product AS ServiceName,\n",
+        "  -- 3.1.56 Service Provider Name (Mandatory - NEW in FOCUS 1.3)\n",
+        "  'Databricks' AS ServiceProviderName,\n",
+        "  -- 3.1.57 Service Subcategory (Recommended)\n",
+        "  CASE\n",
+        "    -- Compute\n",
+        "    WHEN u.billing_origin_product = 'ALL_PURPOSE'\n",
+        "      THEN 'Virtual Machines'\n",
+        "    WHEN u.billing_origin_product = 'INTERACTIVE'\n",
+        "      THEN\n",
+        "        CASE\n",
+        "          WHEN upper(u.sku_name) LIKE '%SERVERLESS%' THEN 'Serverless Compute'\n",
+        "          ELSE 'Virtual Machines'\n",
+        "        END\n",
+        "    WHEN u.billing_origin_product IN ('NOTEBOOKS', 'SHARED_SERVERLESS_COMPUTE')\n",
+        "      THEN 'Serverless Compute'\n",
+        "    -- Analytics\n",
+        "    WHEN u.billing_origin_product IN ('JOBS', 'DLT')\n",
+        "      THEN 'Data Processing'\n",
+        "    -- AI and Machine Learning\n",
+        "    WHEN u.billing_origin_product = 'MODEL_SERVING'\n",
+        "      THEN 'AI Platforms'\n",
+        "    WHEN u.billing_origin_product IN ('FOUNDATION_MODEL_TRAINING', 'AGENT_BRICKS', 'AI_RUNTIME', 'SUPERVISOR_AGENT', 'GENIE')\n",
+        "      THEN 'Generative AI'\n",
+        "    WHEN u.billing_origin_product = 'FEATURE_STORE'\n",
+        "      THEN 'Machine Learning'\n",
+        "    WHEN u.billing_origin_product IN ('AI_GATEWAY', 'AI_FUNCTIONS')\n",
+        "      THEN 'AI Platforms'\n",
+        "    WHEN u.billing_origin_product IN ('VECTOR_SEARCH', 'AGENT_EVALUATION')\n",
+        "      THEN 'Other (AI and Machine Learning)'\n",
+        "    -- Storage\n",
+        "    WHEN u.billing_origin_product = 'DEFAULT_STORAGE'\n",
+        "      THEN 'Object Storage'\n",
+        "    -- Databases\n",
+        "    WHEN u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')\n",
+        "      THEN 'Data Warehouses'\n",
+        "    WHEN u.billing_origin_product IN ('DATABASE', 'LAKEBASE', 'ONLINE_TABLES')\n",
+        "      THEN 'Relational Databases'\n",
+        "    -- Management and Governance\n",
+        "    WHEN u.billing_origin_product IN ('LAKEHOUSE_MONITORING', 'DATA_QUALITY_MONITORING')\n",
+        "      THEN 'Observability'\n",
+        "    WHEN u.billing_origin_product = 'PREDICTIVE_OPTIMIZATION'\n",
+        "      THEN 'Cost Management'\n",
+        "    WHEN u.billing_origin_product = 'DISASTER_RECOVERY'\n",
+        "      THEN 'Disaster Recovery'\n",
+        "    WHEN u.billing_origin_product IN ('CLEAN_ROOM', 'DATA_SHARING')\n",
+        "      THEN 'Other (Management and Governance)'\n",
+        "    -- Security\n",
+        "    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION'\n",
+        "      THEN 'Security Posture Management'\n",
+        "    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'\n",
+        "      THEN 'Other (Security)'\n",
+        "    -- Networking\n",
+        "    WHEN u.billing_origin_product = 'NETWORKING'\n",
+        "      THEN 'Network Connectivity'\n",
+        "    -- Integration\n",
+        "    WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT'\n",
+        "      THEN 'Other (Integration)'\n",
+        "    -- Developer Tools\n",
+        "    WHEN u.billing_origin_product = 'BASE_ENVIRONMENTS'\n",
+        "      THEN 'Development Environments'\n",
+        "    -- Web\n",
+        "    WHEN u.billing_origin_product = 'APPS'\n",
+        "      THEN 'Application Platforms'\n",
+        "    ELSE 'Other (Other)'\n",
+        "  END AS ServiceSubcategory,\n",
+        "  -- 3.1.58 SKU ID (Conditional)\n",
+        "  u.sku_name AS SkuId,\n",
+        "  -- 3.1.59 SKU Meter (Conditional)\n",
+        "  u.usage_type AS SkuMeter,\n",
+        "  -- 3.1.60 SKU Price Details (Conditional)\n",
+        "  to_json(\n",
+        "    map_from_entries(\n",
+        "      filter(\n",
+        "        transform(\n",
+        "          map_entries(from_json(to_json(u.product_features), 'map<string, string>')),\n",
+        "          e -> named_struct('key', concat('x_', e.key), 'value', e.value)\n",
+        "        ),\n",
+        "        kv -> kv.value IS NOT NULL\n",
+        "      )\n",
+        "    )\n",
+        "  ) AS SkuPriceDetails,\n",
+        "  -- 3.1.61 SKU Price ID (Conditional)\n",
+        "  u.sku_name AS SkuPriceId,\n",
+        "  -- 3.1.62 Sub Account ID (Conditional)\n",
+        "  u.workspace_id AS SubAccountId,\n",
+        "  -- 3.1.63 Sub Account Name (Conditional)\n",
+        "  u.workspace_name AS SubAccountName,\n",
+        "  -- 3.1.64 Sub Account Type (Conditional)\n",
+        "  'Workspace' AS SubAccountType,\n",
+        "  -- 3.1.65 Tags (Conditional)\n",
+        "  u.custom_tags AS Tags\n",
+        "FROM\n",
+        "  usage_with_pricing u\n",
+        ") AS focus\n",
+        "\n",
+        ") AS f\n",
+        "WHERE ResourceId IS NOT NULL\n",
+        "GROUP BY ALL\n",
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY SubAccountId, ServiceCategory ORDER BY effective_cost DESC) <= 25\n",
+        "ORDER BY effective_cost DESC\n"
+      ],
+      "parameters": [
+        {
+          "keyword": "account_prices",
+          "displayName": "Account prices table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "system.billing.list_prices"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Cost overview",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "# Cloud Cost and Usage\n",
+                "\n",
+                "See what you spend, where it goes, and how much you save across your providers, accounts, and services."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_effective",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    },
+                    {
+                      "name": "weekly(charge_date)",
+                      "expression": "DATE_TRUNC(\"WEEK\", `charge_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(effective_cost)",
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "weekly(charge_date)"
+                }
+              },
+              "frame": {
+                "title": "Effective cost",
+                "showTitle": true,
+                "description": "Amortized cost after discounts and commitments",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_billed",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "sum(billed_cost)",
+                      "expression": "SUM(`billed_cost`)"
+                    },
+                    {
+                      "name": "weekly(charge_date)",
+                      "expression": "DATE_TRUNC(\"WEEK\", `charge_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(billed_cost)",
+                  "displayName": "Billed cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "weekly(charge_date)"
+                }
+              },
+              "frame": {
+                "title": "Billed cost",
+                "showTitle": true,
+                "description": "Invoiced amount for the period",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_list",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "sum(list_cost)",
+                      "expression": "SUM(`list_cost`)"
+                    },
+                    {
+                      "name": "weekly(charge_date)",
+                      "expression": "DATE_TRUNC(\"WEEK\", `charge_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(list_cost)",
+                  "displayName": "List cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "weekly(charge_date)"
+                }
+              },
+              "frame": {
+                "title": "List cost",
+                "showTitle": true,
+                "description": "Public on-demand price",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi_savings",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "sum(savings)",
+                      "expression": "SUM(`savings`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(savings)",
+                  "displayName": "Savings vs list",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "title": "Savings vs list",
+                "showTitle": true,
+                "description": "List cost minus effective cost on usage",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "weekly_by_category",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "weekly(charge_date)",
+                      "expression": "DATE_TRUNC(\"WEEK\", `charge_date`)"
+                    },
+                    {
+                      "name": "ServiceCategory",
+                      "expression": "`ServiceCategory`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "weekly(charge_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Week"
+                },
+                "y": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "ServiceCategory",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service category"
+                }
+              },
+              "frame": {
+                "title": "Weekly effective cost by service category",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 8,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "category_share",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ServiceCategory",
+                      "expression": "`ServiceCategory`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "pie",
+              "encodings": {
+                "angle": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost"
+                },
+                "color": {
+                  "fieldName": "ServiceCategory",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service category"
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "title": "Share by service category",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 5,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "weekly_by_provider",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "weekly(charge_date)",
+                      "expression": "DATE_TRUNC(\"WEEK\", `charge_date`)"
+                    },
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "weekly(charge_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Week"
+                },
+                "y": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "ServiceProviderName",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service provider"
+                }
+              },
+              "frame": {
+                "title": "Weekly effective cost by service provider",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 8,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "provider_share",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "pie",
+              "encodings": {
+                "angle": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost"
+                },
+                "color": {
+                  "fieldName": "ServiceProviderName",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service provider"
+                },
+                "label": {
+                  "show": true
+                }
+              },
+              "frame": {
+                "title": "Share by service provider",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 11,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "by_subaccount",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "SubAccountName",
+                      "expression": "`SubAccountName`"
+                    },
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "SubAccountName",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "value"
+                    }
+                  },
+                  "displayName": "Sub-account"
+                },
+                "color": {
+                  "fieldName": "ServiceProviderName",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service provider"
+                }
+              },
+              "frame": {
+                "title": "Effective cost by sub-account",
+                "showTitle": true,
+                "description": "Accounts, subscriptions, and workspaces",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 17,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "by_charge_category",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ChargeCategory",
+                      "expression": "`ChargeCategory`"
+                    },
+                    {
+                      "name": "sum(billed_cost)",
+                      "expression": "SUM(`billed_cost`)"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "ChargeCategory",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Charge category"
+                },
+                "y": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "sum(billed_cost)",
+                      "displayName": "Billed cost"
+                    },
+                    {
+                      "fieldName": "sum(effective_cost)",
+                      "displayName": "Effective cost"
+                    }
+                  ]
+                }
+              },
+              "frame": {
+                "title": "Billed vs effective cost by charge category",
+                "showTitle": true,
+                "description": "Usage, purchases, taxes, and credits",
+                "showDescription": true
+              },
+              "mark": {
+                "layout": "group"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 17,
+            "width": 6,
+            "height": 5
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "services",
+      "displayName": "Services and resources",
+      "layout": [
+        {
+          "widget": {
+            "name": "svc_title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Services and resources\n",
+                "\n",
+                "Where the money goes: spend by service, by type of resource, and the individual resources costing the most. Use it to assign owners and decide what to optimize first."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "by_service",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ServiceName",
+                      "expression": "`ServiceName`"
+                    },
+                    {
+                      "name": "ServiceCategory",
+                      "expression": "`ServiceCategory`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "ServiceName",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "value"
+                    }
+                  },
+                  "displayName": "Service"
+                },
+                "color": {
+                  "fieldName": "ServiceCategory",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service category"
+                }
+              },
+              "frame": {
+                "title": "Effective cost by service",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 10
+          }
+        },
+        {
+          "widget": {
+            "name": "by_resource_type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ResourceType",
+                      "expression": "`ResourceType`"
+                    },
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    },
+                    {
+                      "name": "sum(effective_cost)",
+                      "expression": "SUM(`effective_cost`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "sum(effective_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Effective cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "ResourceType",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "value"
+                    }
+                  },
+                  "displayName": "Resource type"
+                },
+                "color": {
+                  "fieldName": "ServiceProviderName",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service provider"
+                }
+              },
+              "frame": {
+                "title": "Effective cost by resource type",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 10
+          }
+        },
+        {
+          "widget": {
+            "name": "top_resources",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_resources",
+                  "fields": [
+                    {
+                      "name": "ResourceName",
+                      "expression": "`ResourceName`"
+                    },
+                    {
+                      "name": "ResourceType",
+                      "expression": "`ResourceType`"
+                    },
+                    {
+                      "name": "ServiceName",
+                      "expression": "`ServiceName`"
+                    },
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    },
+                    {
+                      "name": "SubAccountName",
+                      "expression": "`SubAccountName`"
+                    },
+                    {
+                      "name": "effective_cost",
+                      "expression": "`effective_cost`"
+                    },
+                    {
+                      "name": "first_seen",
+                      "expression": "`first_seen`"
+                    },
+                    {
+                      "name": "last_seen",
+                      "expression": "`last_seen`"
+                    },
+                    {
+                      "name": "ResourceId",
+                      "expression": "`ResourceId`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "ResourceName",
+                    "displayName": "Resource"
+                  },
+                  {
+                    "fieldName": "ResourceType",
+                    "displayName": "Resource type"
+                  },
+                  {
+                    "fieldName": "ServiceName",
+                    "displayName": "Service"
+                  },
+                  {
+                    "fieldName": "ServiceProviderName",
+                    "displayName": "Service provider"
+                  },
+                  {
+                    "fieldName": "SubAccountName",
+                    "displayName": "Sub-account"
+                  },
+                  {
+                    "fieldName": "effective_cost",
+                    "displayName": "Effective cost",
+                    "format": {
+                      "type": "number-currency",
+                      "currencyCode": "USD",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 2
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "first_seen",
+                    "displayName": "First seen"
+                  },
+                  {
+                    "fieldName": "last_seen",
+                    "displayName": "Last seen"
+                  },
+                  {
+                    "fieldName": "ResourceId",
+                    "displayName": "Resource ID"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Top resources by effective cost",
+                "showTitle": true,
+                "description": "Top 25 per sub-account and service category, all time",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 12,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    },
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "f_date",
+            "queries": [
+              {
+                "name": "ds_cost_charge_date",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "charge_date",
+                      "expression": "`charge_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "charge_date",
+                    "displayName": "Charge date",
+                    "queryName": "ds_cost_charge_date"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Charge date",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "f_provider",
+            "queries": [
+              {
+                "name": "ds_cost_ServiceProviderName",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_resources_ServiceProviderName",
+                "query": {
+                  "datasetName": "ds_resources",
+                  "fields": [
+                    {
+                      "name": "ServiceProviderName",
+                      "expression": "`ServiceProviderName`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "ServiceProviderName",
+                    "displayName": "Service provider",
+                    "queryName": "ds_cost_ServiceProviderName"
+                  },
+                  {
+                    "fieldName": "ServiceProviderName",
+                    "displayName": "Service provider",
+                    "queryName": "ds_resources_ServiceProviderName"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Service provider",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "f_subaccount",
+            "queries": [
+              {
+                "name": "ds_cost_SubAccountName",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "SubAccountName",
+                      "expression": "`SubAccountName`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_resources_SubAccountName",
+                "query": {
+                  "datasetName": "ds_resources",
+                  "fields": [
+                    {
+                      "name": "SubAccountName",
+                      "expression": "`SubAccountName`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "SubAccountName",
+                    "displayName": "Sub-account",
+                    "queryName": "ds_cost_SubAccountName"
+                  },
+                  {
+                    "fieldName": "SubAccountName",
+                    "displayName": "Sub-account",
+                    "queryName": "ds_resources_SubAccountName"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Sub-account",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "f_category",
+            "queries": [
+              {
+                "name": "ds_cost_ServiceCategory",
+                "query": {
+                  "datasetName": "ds_cost",
+                  "fields": [
+                    {
+                      "name": "ServiceCategory",
+                      "expression": "`ServiceCategory`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_resources_ServiceCategory",
+                "query": {
+                  "datasetName": "ds_resources",
+                  "fields": [
+                    {
+                      "name": "ServiceCategory",
+                      "expression": "`ServiceCategory`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "ServiceCategory",
+                    "displayName": "Service category",
+                    "queryName": "ds_cost_ServiceCategory"
+                  },
+                  {
+                    "fieldName": "ServiceCategory",
+                    "displayName": "Service category",
+                    "queryName": "ds_resources_ServiceCategory"
+                  }
+                ]
+              },
+              "frame": {
+                "title": "Service category",
+                "showTitle": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#F7F8FA",
+        "dark": "#1F272D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "widgetBorderColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "fontColor": {
+        "light": "#11171C",
+        "dark": "#E8ECF0"
+      },
+      "selectionColor": {
+        "light": "#2272B4",
+        "dark": "#8ACAFF"
+      },
+      "visualizationColors": [
+        "#0072B2",
+        "#E69F00",
+        "#009E73",
+        "#CC79A7",
+        "#56B4E9",
+        "#D55E00",
+        "#F0E442",
+        "#7F7F7F",
+        "#332288",
+        "#88CCEE"
+      ],
+      "widgetHeaderAlignment": "LEFT",
+      "widgetCornerRadius": 8
+    }
+  }
+}

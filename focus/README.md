@@ -31,6 +31,45 @@ Set this as a Databricks SQL query parameter or substitute it directly in the qu
 
 Set the parameter according to the descriptions above and run in Databricks SQL or a notebook.
 
+## Dashboards
+
+Two ready-to-import AI/BI dashboards visualize the FOCUS dataset for FinOps teams. They have the same pages and charts; each one embeds the matching FOCUS query, so no tables or views need to be created first.
+
+| File | Dataset |
+|------|---------|
+| [`dashboards/focus_1_4_cost_and_usage.lvdash.json`](dashboards/focus_1_4_cost_and_usage.lvdash.json) | FOCUS 1.4 ([`focus_query_1_4.sql`](focus_query_1_4.sql)) |
+| [`dashboards/focus_1_3_cost_and_usage.lvdash.json`](dashboards/focus_1_3_cost_and_usage.lvdash.json) | FOCUS 1.3 ([`focus_query_1_3.sql`](focus_query_1_3.sql)) |
+
+**What's in them**
+
+- **Cost overview:** effective, billed, and list cost, savings vs list, weekly cost and share by service category and by service provider, cost by sub-account, and billed vs effective cost by charge category.
+- **Services and resources:** cost by service and by resource type, and the top 25 resources per sub-account and service category.
+- **Filters:** charge date, service provider, sub-account, and service category, applied across pages.
+
+### Import
+
+1. Download the `.lvdash.json` file for the FOCUS version you want.
+2. From the **Dashboards** listing page, open the actions menu and choose **Import dashboard from file**. Click **Choose file**, select the `.lvdash.json` file, then click **Import dashboard**. The dashboard is saved to your user folder. See [Export, import, or replace a dashboard](https://docs.databricks.com/aws/en/dashboards/automate/import-export).
+3. Open the draft and select the SQL warehouse that runs its queries. A serverless SQL warehouse is recommended.
+4. If you are in the Account Prices Preview, set the `account_prices` parameter to `system.billing.account_prices` (see [Parameters](#parameters)). In the draft dashboard, open the **Data** tab and update the parameter's default value in **both** datasets (`ds_cost` and `ds_resources`). Otherwise, keep the default `system.billing.list_prices`.
+5. **Publish** the dashboard. Publish with embedded credentials to let viewers see the data without their own access to the system tables, or without embedded credentials so that each viewer's own permissions apply.
+
+To import with the Databricks CLI instead:
+
+```bash
+databricks lakeview create \
+  --display-name "FinOps Cost and Usage" \
+  --warehouse-id <warehouse-id> \
+  --serialized-dashboard "$(cat focus_1_4_cost_and_usage.lvdash.json)"
+```
+
+### Dashboard notes
+
+- The dashboards cover the whole Databricks account. Use the **Sub-account** filter to focus on specific workspaces. Workspaces that share a name are shown with their workspace ID.
+- The person who publishes the dashboard (or every viewer, without embedded credentials) needs `SELECT` on the system tables listed in [Requirements](#requirements).
+- Every dashboard load recalculates the FOCUS query over `system.billing.usage`. On large accounts, expect queries to take longer. If you need faster loads, save the query output to a table on a schedule and point the datasets at that table.
+- Costs are in USD, matching the query.
+
 ## FOCUS 1.4 Column Coverage
 
 | Section | Column | Conformance | Value |
@@ -86,7 +125,7 @@ Set the parameter according to the descriptions above and run in Databricks SQL 
 | 3.1.49 | RegionId | Conditional | Derived from `current_metastore()` |
 | 3.1.50 | RegionName | Conditional | Derived from `current_metastore()` |
 | 3.1.51 | ResourceId | Conditional | Mapped per `billing_origin_product` |
-| 3.1.52 | ResourceName | Conditional | Resolved via system table joins |
+| 3.1.52 | ResourceName | Conditional | Resolved via system table joins and `usage_metadata`; `NULL` when no display name exists |
 | 3.1.53 | ResourceType | Conditional | Mapped per `billing_origin_product` |
 | 3.1.54 | ServiceCategory | Mandatory | FOCUS taxonomy mapped from `billing_origin_product` |
 | 3.1.55 | ServiceName | Mandatory | `billing_origin_product` |
@@ -106,6 +145,8 @@ Set the parameter according to the descriptions above and run in Databricks SQL 
 - Mapping is on a best-effort basis and will improve as additional data is exposed in system tables. Use the SQL script as a starting point and adapt as needed.
 - `RegionId` and `RegionName` are derived from `current_metastore()`, which returns the metastore region rather than the per-workspace region. In multi-region deployments, join workspace metadata or map `workspace_url` to regions for greater accuracy.
 - `EffectiveCost` equals `BilledCost` because commitment discount and savings plan data are not available in Databricks system tables.
+- Prices are matched to usage with half-open price windows (start inclusive, end exclusive, open-ended when `price_end_time` is `NULL`) on SKU, unit, account, and cloud, so each usage record produces exactly one FOCUS row.
+- Usage with no matching price (for example, SKUs without a list price) has zero cost and `BillingCurrency` / `PricingCurrency` of `USD`, because those columns must not be null.
 
 ## Attribution
 
