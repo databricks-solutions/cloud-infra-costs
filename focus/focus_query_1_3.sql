@@ -10,7 +10,7 @@ WITH pipeline_names AS (
   SELECT account_id, workspace_id, pipeline_id, name AS pipeline_name
   FROM system.lakeflow.pipelines
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY account_id, workspace_id, pipeline_id ORDER BY create_time DESC
+    PARTITION BY account_id, workspace_id, pipeline_id ORDER BY change_time DESC
   ) = 1
 ),
 cluster_names AS (
@@ -30,12 +30,12 @@ warehouse_names AS (
   ) = 1
 ),
 list_prices as (
-  select coalesce(price_end_time, date_add(current_date, 1)) as coalesced_price_end_time, *
+  select *
   from system.billing.list_prices
   where currency_code = 'USD'
 ),
 account_prices as (
-  select coalesce(price_end_time, date_add(current_date, 1)) as coalesced_price_end_time, *
+  select *
   from IDENTIFIER(:account_prices)
   where currency_code = 'USD'
 ),
@@ -72,14 +72,18 @@ usage_with_pricing AS (
         ON u.sku_name = lp.sku_name
         AND u.usage_unit = lp.usage_unit
         AND u.account_id = lp.account_id
-        -- Match usage time to the valid price window
-        AND u.usage_end_time between lp.price_start_time and lp.coalesced_price_end_time
+        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)
+        AND u.cloud = lp.cloud
+        AND u.usage_end_time >= lp.price_start_time
+        AND (lp.price_end_time IS NULL OR u.usage_end_time < lp.price_end_time)
       LEFT JOIN account_prices ap
         ON u.sku_name = ap.sku_name
         AND u.usage_unit = ap.usage_unit
         AND u.account_id = ap.account_id
-        -- Match usage time to the valid price window
-        AND u.usage_end_time between ap.price_start_time and ap.coalesced_price_end_time
+        -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)
+        AND u.cloud = ap.cloud
+        AND u.usage_end_time >= ap.price_start_time
+        AND (ap.price_end_time IS NULL OR u.usage_end_time < ap.price_end_time)
       LEFT JOIN system.access.workspaces_latest w
         ON u.account_id = w.account_id
         AND u.workspace_id = w.workspace_id
@@ -118,7 +122,7 @@ SELECT
   -- 3.1.10 Billing Account Type (Conditional)
   CAST(NULL AS STRING) AS BillingAccountType,
   -- 3.1.11 Billing Currency (Mandatory)
-  u.currency_code AS BillingCurrency,
+  COALESCE(u.currency_code, 'USD') AS BillingCurrency,
   -- 3.1.12 Billing Period End (Mandatory) — exclusive end of the calendar month
   DATE_TRUNC('MONTH', u.usage_date)
   + INTERVAL 1 MONTH AS BillingPeriodEnd,
@@ -184,7 +188,7 @@ SELECT
   -- 3.1.40 Pricing Category (Conditional)
   'Standard' AS PricingCategory,
   -- 3.1.41 Pricing Currency (Conditional)
-  u.currency_code AS PricingCurrency,
+  COALESCE(u.currency_code, 'USD') AS PricingCurrency,
   -- 3.1.42 Pricing Currency Contracted Unit Price (Conditional)
   CAST(u.account_unit_price AS DECIMAL(30, 15)) AS PricingCurrencyContractedUnitPrice,
   -- 3.1.43 Pricing Currency Effective Cost (Conditional)
@@ -314,16 +318,34 @@ SELECT
   -- 3.1.52 Resource Name (Conditional)
   -- Names are resolved via system table joins (pipelines, clusters, warehouses).
   -- For resources without a dedicated system table, name fields from usage_metadata are used.
-  -- Falls back to the resource ID when the name is not available.
+  -- Falls back to the resource ID only where the branch says so; otherwise null (FOCUS).
   CASE
+    -- Usage that runs inside a pipeline context is identified by its pipeline (matches ResourceId)
+    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%'
+      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)
+    WHEN u.billing_origin_product = 'VECTOR_SEARCH'
+      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')
+      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)
+    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%'
+      THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)
+    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE'
+      THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)
     WHEN u.billing_origin_product IN ('JOBS')
       THEN COALESCE(u.usage_metadata.job_name, u.usage_metadata.job_id)
     WHEN u.billing_origin_product IN ('DLT', 'LAKEFLOW_CONNECT', 'ONLINE_TABLES')
       THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)
     WHEN u.billing_origin_product = 'ALL_PURPOSE'
       THEN COALESCE(u.cluster_name, u.usage_metadata.cluster_id)
-    WHEN u.billing_origin_product = 'SQL'
+    WHEN u.billing_origin_product IN ('SQL', 'LAKEHOUSE_REAL_TIME')
       THEN COALESCE(u.warehouse_name, u.usage_metadata.warehouse_id)
+    WHEN u.billing_origin_product = 'LAKEHOUSE_MONITORING'
+      THEN u.custom_tags['LakehouseMonitoringTableId']
+    WHEN u.billing_origin_product = 'DATA_QUALITY_MONITORING'
+      THEN u.usage_metadata.schema_id
+    WHEN u.billing_origin_product = 'DATA_CLASSIFICATION'
+      THEN u.usage_metadata.catalog_id
+    WHEN u.billing_origin_product = 'FINE_GRAINED_ACCESS_CONTROL'
+      THEN u.custom_tags['Name']
     WHEN u.billing_origin_product IN ('MODEL_SERVING', 'AI_GATEWAY', 'AI_FUNCTIONS', 'VECTOR_SEARCH')
       THEN COALESCE(u.usage_metadata.endpoint_name, u.usage_metadata.endpoint_id)
     WHEN u.billing_origin_product = 'APPS'
@@ -344,10 +366,18 @@ SELECT
       THEN u.usage_metadata.base_environment_id
     WHEN u.billing_origin_product = 'DATA_SHARING'
       THEN u.usage_metadata.sharing_materialization_id
-    ELSE u.billing_origin_product
+    -- No display name available: FOCUS requires null rather than a generated label
+    ELSE NULL
   END AS ResourceName,
   -- 3.1.53 Resource Type (Conditional)
   CASE
+    -- Same exceptions as ResourceId: usage that runs inside a pipeline or on a cluster
+    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'VECTOR_SEARCH'
+      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')
+      THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE' THEN 'Cluster'
     WHEN u.billing_origin_product = 'JOBS' THEN 'Job'
     WHEN u.billing_origin_product = 'DLT' THEN 'Spark Declarative Pipeline'
     WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT' THEN 'LakeFlow Connect'
