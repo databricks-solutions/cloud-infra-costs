@@ -30,12 +30,12 @@ warehouse_names AS (
   ) = 1
 ),
 list_prices as (
-  select coalesce(price_end_time, date_add(current_date, 1)) as coalesced_price_end_time, *
+  select *
   from system.billing.list_prices
   where currency_code = 'USD'
 ),
 account_prices as (
-  select coalesce(price_end_time, date_add(current_date, 1)) as coalesced_price_end_time, *
+  select *
   from IDENTIFIER(:account_prices)
   where currency_code = 'USD'
 ),
@@ -73,15 +73,17 @@ usage_with_pricing AS (
         AND u.usage_unit = lp.usage_unit
         AND u.account_id = lp.account_id
         -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)
+        AND u.cloud = lp.cloud
         AND u.usage_end_time >= lp.price_start_time
-        AND u.usage_end_time < lp.coalesced_price_end_time
+        AND (lp.price_end_time IS NULL OR u.usage_end_time < lp.price_end_time)
       LEFT JOIN account_prices ap
         ON u.sku_name = ap.sku_name
         AND u.usage_unit = ap.usage_unit
         AND u.account_id = ap.account_id
         -- Match usage time to the valid price window (half-open: start inclusive, end exclusive)
+        AND u.cloud = ap.cloud
         AND u.usage_end_time >= ap.price_start_time
-        AND u.usage_end_time < ap.coalesced_price_end_time
+        AND (ap.price_end_time IS NULL OR u.usage_end_time < ap.price_end_time)
       LEFT JOIN system.access.workspaces_latest w
         ON u.account_id = w.account_id
         AND u.workspace_id = w.workspace_id
@@ -317,7 +319,7 @@ SELECT
   -- Names are resolved via system table joins (pipelines, clusters, warehouses).
   -- For resources without a dedicated system table, name fields from usage_metadata are used.
   -- Falls back to the resource ID when the name is not available.
-  COALESCE(CASE
+  CASE
     -- Usage that runs inside a pipeline context is identified by its pipeline (matches ResourceId)
     WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%'
       THEN COALESCE(u.pipeline_name, u.usage_metadata.dlt_pipeline_id)
@@ -365,9 +367,16 @@ SELECT
     WHEN u.billing_origin_product = 'DATA_SHARING'
       THEN u.usage_metadata.sharing_materialization_id
     ELSE u.billing_origin_product
-  END, u.billing_origin_product) AS ResourceName,
+  END AS ResourceName,
   -- 3.1.53 Resource Type (Conditional)
   CASE
+    -- Same exceptions as ResourceId: usage that runs inside a pipeline or on a cluster
+    WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'VECTOR_SEARCH'
+      AND (u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' OR u.sku_name LIKE 'ENTERPRISE_SERVERLESS_SQL_COMPUTE%')
+      THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'DATABASE' AND u.sku_name LIKE 'ENTERPRISE_JOBS_SERVERLESS_COMPUTE%' THEN 'Spark Declarative Pipeline'
+    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.sku_name = 'ENTERPRISE_ALL_PURPOSE_COMPUTE' THEN 'Cluster'
     WHEN u.billing_origin_product = 'JOBS' THEN 'Job'
     WHEN u.billing_origin_product = 'DLT' THEN 'Spark Declarative Pipeline'
     WHEN u.billing_origin_product = 'LAKEFLOW_CONNECT' THEN 'LakeFlow Connect'
