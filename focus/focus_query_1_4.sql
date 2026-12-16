@@ -318,7 +318,7 @@ SELECT
   -- 3.1.52 Resource Name (Conditional)
   -- Names are resolved via system table joins (pipelines, clusters, warehouses).
   -- For resources without a dedicated system table, name fields from usage_metadata are used.
-  -- Falls back to the resource ID when the name is not available.
+  -- Falls back to the resource ID only where the branch says so; otherwise null (FOCUS).
   CASE
     -- Usage that runs inside a pipeline context is identified by its pipeline (matches ResourceId)
     WHEN u.billing_origin_product = 'SQL' AND u.sku_name LIKE '%_JOBS_SERVERLESS_COMPUTE%'
@@ -366,7 +366,8 @@ SELECT
       THEN u.usage_metadata.base_environment_id
     WHEN u.billing_origin_product = 'DATA_SHARING'
       THEN u.usage_metadata.sharing_materialization_id
-    ELSE u.billing_origin_product
+    -- No display name available: FOCUS requires null rather than a generated label
+    ELSE NULL
   END AS ResourceName,
   -- 3.1.53 Resource Type (Conditional)
   CASE
